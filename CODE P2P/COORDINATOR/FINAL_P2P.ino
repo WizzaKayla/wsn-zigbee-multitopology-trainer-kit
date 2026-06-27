@@ -1,0 +1,420 @@
+/*
+ * P2P TOPOLOGY — COORDINATOR v2
+ *
+ * Update dari v1: Pakai 2 LCD (LCD Sensor 0x27 + LCD QoS 0x26)
+ * biar konsisten dengan Star v13, Mesh v2, Tree v1.
+ *
+ * Struktur topologi:
+ *   ED1 (ESP32+XBee) ↔ COORDINATOR (ESP32+XBee)
+ *   Langsung, tanpa router.
+ *
+ * FORMAT PAYLOAD ED:
+ *   P2P_ED1|SEQ:12|T:28.5|H:65|L:1|TS:24000
+ *
+ * FORMAT CSV:
+ *   No,SEQ,Node,Temp,Hum,LDR,Delay(ms),PDR(%),Throughput(bps)
+ *
+ * FORMAT LCD SENSOR (0x27):
+ *   Row 0: "   P2P TOPOLOGY     "
+ *   Row 1: "E1 T:28.5 H:65 L:G  "   ← sensor / [NO SIGNAL] / [MODE SLEEP]
+ *   Row 2: "                    "   ← kosong (hanya 1 ED)
+ *   Row 3: "                    "   ← kosong
+ *
+ * FORMAT LCD QoS (0x26):
+ *   Row 0: " QOS P2P TOPOLOGY   "
+ *   Row 1: "E1 D5ms P100% T298  "   ← QoS / [NO SIGNAL] / [FINISH]
+ *   Row 2: "                    "   ← kosong
+ *   Row 3: "Status: OK          "   ← status dinamis
+ *
+ * CATATAN DELAY (sama persis Star v13):
+ *   gap   = millis()_koordinator_sekarang - millis()_koordinator_paket_sebelumnya
+ *   delay = gap - SEND_INTERVAL (2000ms)
+ *   Guard d < 500ms → buang outlier ekstrem
+ *
+ * PENTING: XBee Coordinator harus SM=0 (No Sleep)!
+ */
+
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+
+#define RXD2      16
+#define TXD2      17
+#define LED_RED   25
+#define LED_GREEN 26
+
+LiquidCrystal_I2C lcdSensor(0x27, 20, 4);
+LiquidCrystal_I2C lcdQoS(0x26, 20, 4);
+
+#define TIMEOUT_NODE      45000UL
+#define SEND_INTERVAL     2000
+#define GREEN_BLINK_MS    200
+#define LCD_INTERVAL      300UL
+#define NO_SIGNAL_TIMEOUT 8000UL
+
+struct NodeData {
+  float temp = 0, hum = 0;
+  int   ldr  = 0;
+  unsigned long lastReceive     = 0;
+  unsigned long lastReceiveTime = 0;
+  unsigned long lastTS          = 0;
+  unsigned long throughputStart = 0;
+  unsigned long bytes           = 0;
+  float totalDelay  = 0;
+  float avgDelay    = 0;
+  float throughput  = 0;
+  float pdr         = 0;
+  int   received    = 0;
+  int   expectedSeq = 1;
+  int   lastSeq     = 0;
+  bool  active      = false;
+  bool  sleeping    = false;
+};
+
+NodeData ed1;
+String        incomingData = "";
+int           csvNo        = 0;
+
+bool          greenBlinking = false;
+unsigned long greenOnTime   = 0;
+
+unsigned long lastDisplaySensor = 0;
+unsigned long lastDisplayQoS    = 0;
+
+// ===================== PROTOTYPES =====================
+void receiveData();
+void processNode(NodeData &nd, const char* name, int seq, float t, float h, int l, int len, unsigned long ts);
+void setSleeping(NodeData &nd, unsigned long now);
+void resetNode(NodeData &nd, unsigned long now);
+void calculateQoS(NodeData &nd, int seq, unsigned long now, int dataLen, unsigned long ts);
+void checkTimeout();
+void handleGreenBlink();
+void setRedLED();
+void displayLCD();
+void displayQoS();
+void printCSV(const char* node, NodeData &nd, int seq);
+float getValue(String data, String key);
+void lcdPrintRow(LiquidCrystal_I2C &lcd, int row, String text);
+String buildSensorRow(NodeData &nd, const char* label);
+String buildQoSRow(NodeData &nd, const char* label);
+String buildStatusRow();
+
+// ===================== SETUP =====================
+
+void setup() {
+  Serial.begin(9600);
+  Serial2.begin(9600, SERIAL_8N1, RXD2, TXD2);
+
+  lcdSensor.init(); lcdSensor.backlight();
+  lcdQoS.init();    lcdQoS.backlight();
+
+  lcdSensor.clear();
+  lcdSensor.setCursor(3, 0); lcdSensor.print("P2P TOPOLOGY");
+  lcdPrintRow(lcdSensor, 1, "E1 T:-- H:-- L:-    ");
+  lcdPrintRow(lcdSensor, 2, "                    ");
+  lcdPrintRow(lcdSensor, 3, "                    ");
+
+  lcdQoS.clear();
+  lcdQoS.setCursor(1, 0); lcdQoS.print("QOS P2P TOPOLOGY");
+  lcdPrintRow(lcdQoS, 1, "E1 D0ms P0% T0      ");
+  lcdPrintRow(lcdQoS, 2, "                    ");
+  lcdPrintRow(lcdQoS, 3, "Status: Menunggu... ");
+
+  pinMode(LED_RED,   OUTPUT);
+  pinMode(LED_GREEN, OUTPUT);
+  digitalWrite(LED_RED,   HIGH);
+  digitalWrite(LED_GREEN, LOW);
+
+  Serial.println("No,SEQ,Node,Temp,Hum,LDR,Delay(ms),PDR(%),Throughput(bps)");
+}
+
+// ===================== LOOP =====================
+
+void loop() {
+  receiveData();
+  checkTimeout();
+  handleGreenBlink();
+  displayLCD();
+  displayQoS();
+}
+
+// ===================== LED =====================
+
+void setRedLED() {
+  greenBlinking = false;
+  digitalWrite(LED_GREEN, LOW);
+  digitalWrite(LED_RED,   HIGH);
+}
+
+void handleGreenBlink() {
+  if (!greenBlinking) return;
+  if (millis() - greenOnTime >= GREEN_BLINK_MS) {
+    greenBlinking = false;
+    digitalWrite(LED_GREEN, LOW);
+    if (ed1.sleeping || !ed1.active) {
+      digitalWrite(LED_RED, HIGH);
+    } else {
+      digitalWrite(LED_RED, LOW);
+    }
+  }
+}
+
+// ===================== RECEIVE =====================
+
+void receiveData() {
+  while (Serial2.available()) {
+    char c = Serial2.read();
+    if (c == '\n') {
+      incomingData.trim();
+      if (incomingData.length() == 0) { incomingData = ""; return; }
+
+      unsigned long now = millis();
+      bool isED1 = incomingData.indexOf("ED1") >= 0;
+
+      if (!isED1) { incomingData = ""; return; }
+
+      // ── SLEEP signal ──
+      if (incomingData.indexOf("SLEEP") >= 0) {
+        setSleeping(ed1, now);
+        setRedLED();
+        incomingData = "";
+        return;
+      }
+
+      // ── WAKE signal ──
+      if (incomingData.indexOf("WAKE") >= 0) {
+        if (ed1.sleeping) ed1.lastReceive = now;
+        incomingData = "";
+        return;
+      }
+
+      // ── DHT_ERROR signal ──
+      if (incomingData.indexOf("DHT_ERROR") >= 0) {
+        resetNode(ed1, now);
+        Serial.println("# [DHT_ERROR] ED1 - sensor mati, menunggu data pulih...");
+        setRedLED();
+        incomingData = "";
+        return;
+      }
+
+      // ── Data normal ──
+      int   seq  = (int)getValue(incomingData, "SEQ:");
+      float temp = getValue(incomingData, "T:");
+      float hum  = getValue(incomingData, "H:");
+      int   ldr  = (int)getValue(incomingData, "L:");
+      unsigned long ts = (unsigned long)getValue(incomingData, "TS:");
+
+      // Data tidak valid (T=0 & H=0)
+      if (temp == 0.0 && hum == 0.0) {
+        resetNode(ed1, now);
+        Serial.println("# [INVALID_DATA] ED1 - data T&H nol, node direset");
+        setRedLED();
+        incomingData = "";
+        return;
+      }
+
+      // LED hijau kedip
+      digitalWrite(LED_RED,   LOW);
+      digitalWrite(LED_GREEN, HIGH);
+      greenBlinking = true;
+      greenOnTime   = millis();
+
+      processNode(ed1, "ED1", seq, temp, hum, ldr, incomingData.length(), ts);
+      incomingData = "";
+
+    } else {
+      incomingData += c;
+      if (incomingData.length() > 200) incomingData = "";
+    }
+  }
+}
+
+// ===================== NODE LOGIC =====================
+
+void setSleeping(NodeData &nd, unsigned long now) {
+  nd.temp = 0; nd.hum = 0; nd.ldr = 0;
+  nd.avgDelay = 0; nd.pdr = 0; nd.throughput = 0;
+  nd.bytes = 0; nd.totalDelay = 0; nd.received = 0;
+  nd.lastReceive     = now;
+  nd.lastReceiveTime = 0;
+  nd.sleeping        = true;
+  nd.active          = true;
+}
+
+void processNode(NodeData &nd, const char* name, int seq, float temp, float hum, int ldr, int dataLen, unsigned long ts) {
+  unsigned long now = millis();
+
+  if (!nd.active || nd.sleeping) {
+    if (nd.sleeping) {
+      Serial.print("# [WAKE_UP] "); Serial.print(name); Serial.println(" - bangun dari sleep, SEQ reset & QoS fresh");
+    } else {
+      Serial.print("# [NODE_RESET] "); Serial.print(name); Serial.println(" - node aktif pertama kali / setelah reset");
+    }
+    nd.throughputStart = now;
+    nd.bytes           = 0;
+    nd.totalDelay      = 0;
+    nd.avgDelay        = 0;
+    nd.throughput      = 0;
+    nd.pdr             = 0;
+    nd.received        = 0;
+    nd.expectedSeq     = seq;
+    nd.lastSeq         = 0;
+    nd.lastReceive     = 0;
+    nd.lastReceiveTime = 0;
+    nd.lastTS          = 0;
+    nd.active          = true;
+    nd.sleeping        = false;
+  }
+
+  nd.temp = temp;
+  nd.hum  = hum;
+  nd.ldr  = ldr;
+  calculateQoS(nd, seq, now, dataLen, ts);
+  csvNo++;
+  printCSV(name, nd, seq);
+}
+
+void resetNode(NodeData &nd, unsigned long now) {
+  nd.lastReceive     = 0;
+  nd.lastReceiveTime = 0;
+  nd.lastTS          = 0;
+  nd.throughputStart = now;
+  nd.bytes = 0; nd.totalDelay = 0;
+  nd.avgDelay = 0; nd.throughput = 0; nd.pdr = 0;
+  nd.received = 0; nd.expectedSeq = 1; nd.lastSeq = 0;
+  nd.temp = 0; nd.hum = 0; nd.ldr = 0;
+  nd.active = false; nd.sleeping = false;
+}
+
+void calculateQoS(NodeData &nd, int seq, unsigned long now, int dataLen, unsigned long ts) {
+  // Sama persis Star v13: pakai timestamp koordinator
+  if (nd.lastReceiveTime > 0) {
+    float gap = (float)(now - nd.lastReceiveTime);
+    if (seq == nd.lastSeq + 1 && gap < 10000) {
+      float d = gap - (float)SEND_INTERVAL;
+      if (d > 0 && d < 500) {
+        nd.totalDelay += d;
+      }
+    }
+  }
+  nd.lastReceiveTime = now;
+  nd.lastTS          = ts;
+  nd.lastReceive     = now;
+
+  nd.received++;
+  nd.avgDelay = (nd.received > 1) ? (nd.totalDelay / (nd.received - 1)) : 0;
+
+  int totalExpected = seq - nd.expectedSeq + 1;
+  if (totalExpected > 0) {
+    nd.pdr = ((float)nd.received / (float)totalExpected) * 100.0;
+    if (nd.pdr > 100.0) nd.pdr = 100.0;
+  }
+  nd.lastSeq = seq;
+  nd.bytes  += dataLen;
+  float t = (millis() - nd.throughputStart) / 1000.0;
+  if (t > 0) nd.throughput = (nd.bytes * 8.0) / t;
+}
+
+void checkTimeout() {
+  unsigned long now = millis();
+  if (!ed1.sleeping && ed1.active && ed1.lastReceive > 0) {
+    if (now - ed1.lastReceive > TIMEOUT_NODE) {
+      resetNode(ed1, now);
+      setRedLED();
+    }
+  }
+}
+
+// ===================== CSV =====================
+
+void printCSV(const char* node, NodeData &nd, int seq) {
+  Serial.print(csvNo);            Serial.print(",");
+  Serial.print(seq);              Serial.print(",");
+  Serial.print(node);             Serial.print(",");
+  Serial.print(nd.temp, 1);       Serial.print(",");
+  Serial.print(nd.hum,  0);       Serial.print(",");
+  Serial.print(nd.ldr);           Serial.print(",");
+  Serial.print(nd.avgDelay, 1);   Serial.print(",");
+  Serial.print(nd.pdr,  1);       Serial.print(",");
+  Serial.println(nd.throughput, 1);
+}
+
+// ===================== LCD =====================
+
+void lcdPrintRow(LiquidCrystal_I2C &lcd, int row, String text) {
+  while ((int)text.length() < 20) text += ' ';
+  lcd.setCursor(0, row);
+  lcd.print(text.substring(0, 20));
+}
+
+String buildSensorRow(NodeData &nd, const char* label) {
+  char buf[21];
+  if (nd.sleeping) {
+    snprintf(buf, sizeof(buf), "%-2s [MODE SLEEP]     ", label);
+    return String(buf);
+  }
+  if (!nd.active) {
+    snprintf(buf, sizeof(buf), "%-2s T:-- H:-- L:-   ", label);
+    return String(buf);
+  }
+  if (nd.lastReceive > 0 && (millis() - nd.lastReceive) > NO_SIGNAL_TIMEOUT) {
+    snprintf(buf, sizeof(buf), "%-2s  [NO SIGNAL]     ", label);
+    return String(buf);
+  }
+  snprintf(buf, sizeof(buf), "%-2s T:%.1f H:%.0f L:%c ",
+    label, nd.temp, nd.hum, nd.ldr ? 'G' : 'T');
+  return String(buf);
+}
+
+String buildQoSRow(NodeData &nd, const char* label) {
+  char buf[21];
+  if (nd.sleeping) {
+    snprintf(buf, sizeof(buf), "%-2s    [FINISH]      ", label);
+    return String(buf);
+  }
+  if (!nd.active) {
+    snprintf(buf, sizeof(buf), "%-2s D0ms P0%% T0     ", label);
+    return String(buf);
+  }
+  if (nd.lastReceive > 0 && (millis() - nd.lastReceive) > NO_SIGNAL_TIMEOUT) {
+    snprintf(buf, sizeof(buf), "%-2s  [NO SIGNAL]     ", label);
+    return String(buf);
+  }
+  int d = (int)nd.avgDelay;   if (d > 999) d = 999;
+  int p = (int)nd.pdr;        if (p > 100) p = 100;
+  int t = (int)nd.throughput; if (t > 999) t = 999;
+  snprintf(buf, sizeof(buf), "%-2s D%dms P%d%% T%d",
+           label, d, p, t);
+  return String(buf);
+}
+
+String buildStatusRow() {
+  if (ed1.sleeping)  return "Status: Sleep       ";
+  if (!ed1.active)   return "Status: Menunggu... ";
+  if (ed1.lastReceive > 0 && (millis() - ed1.lastReceive) > NO_SIGNAL_TIMEOUT)
+                     return "Status: No Signal   ";
+  return             "Status: OK          ";
+}
+
+void displayLCD() {
+  if (millis() - lastDisplaySensor < LCD_INTERVAL) return;
+  lastDisplaySensor = millis();
+  lcdPrintRow(lcdSensor, 1, buildSensorRow(ed1, "E1"));
+}
+
+void displayQoS() {
+  if (millis() - lastDisplayQoS < LCD_INTERVAL) return;
+  lastDisplayQoS = millis();
+  lcdPrintRow(lcdQoS, 1, buildQoSRow(ed1, "E1"));
+  lcdPrintRow(lcdQoS, 3, buildStatusRow());
+}
+
+// ===================== UTIL =====================
+
+float getValue(String data, String key) {
+  int start = data.indexOf(key);
+  if (start == -1) return 0;
+  start += key.length();
+  int end = data.indexOf("|", start);
+  if (end == -1) end = data.length();
+  return data.substring(start, end).toFloat();
+}
