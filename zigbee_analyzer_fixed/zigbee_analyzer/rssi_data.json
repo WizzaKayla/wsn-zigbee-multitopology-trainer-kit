@@ -1,0 +1,110 @@
+{
+  "Tree|5 m|Siang|ED1": {
+    "rssi": -58.0,
+    "jalur": "Via Router (C\u2192R)",
+    "router": "R1",
+    "jarak_cr": 2.5
+  },
+  "Tree|5 m|Siang|ED2": {
+    "rssi": -59.0,
+    "jalur": "Via Router (C\u2192R)",
+    "router": "R1",
+    "jarak_cr": 2.5
+  },
+  "Tree|5 m|Siang|ED3": {
+    "rssi": -59.0,
+    "jalur": "Via Router (C\u2192R)",
+    "router": "R2",
+    "jarak_cr": 4.0
+  },
+  "Tree|10 m|Pagi|ED1": {
+    "rssi": -64.0,
+    "jalur": "Via Router (C\u2192R)",
+    "router": "R1",
+    "jarak_cr": 5.0
+  },
+  "Tree|10 m|Pagi|ED2": {
+    "rssi": -64.0,
+    "jalur": "Via Router (C\u2192R)",
+    "router": "R1",
+    "jarak_cr": 5.0
+  },
+  "Tree|10 m|Pagi|ED3": {
+    "rssi": -68.0,
+    "jalur": "Via Router (C\u2192R)",
+    "router": "R2",
+    "jarak_cr": 5.0
+  },
+  "Tree|10 m|Siang|ED1": {
+    "rssi": -71.0,
+    "jalur": "Via Router (C\u2192R)",
+    "router": "R1",
+    "jarak_cr": 5.0
+  },
+  "Tree|10 m|Siang|ED2": {
+    "rssi": -71.0,
+    "jalur": "Via Router (C\u2192R)",
+    "router": "R1",
+    "jarak_cr": 5.0
+  },
+  "Tree|10 m|Siang|ED3": {
+    "rssi": -74.0,
+    "jalur": "Via Router (C\u2192R)",
+    "router": "R2",
+    "jarak_cr": 5.0
+  },
+  "Tree|15 m|Pagi|ED1": {
+    "rssi": -87.0,
+    "jalur": "Via Router (C\u2192R)",
+    "router": "R1",
+    "jarak_cr": 12.0
+  },
+  "Tree|15 m|Pagi|ED2": {
+    "rssi": -87.0,
+    "jalur": "Via Router (C\u2192R)",
+    "router": "R1",
+    "jarak_cr": 12.0
+  },
+  "Tree|15 m|Siang|ED1": {
+    "rssi": -92.0,
+    "jalur": "Via Router (C\u2192R)",
+    "router": "R1",
+    "jarak_cr": 12.0
+  },
+  "Tree|15 m|Siang|ED2": {
+    "rssi": -92.0,
+    "jalur": "Via Router (C\u2192R)",
+    "router": "R1",
+    "jarak_cr": 12.0
+  },
+  "Tree|15 m|Siang|ED3": {
+    "rssi": -94.0,
+    "jalur": "Via Router (C\u2192R)",
+    "router": "R2",
+    "jarak_cr": 11.0
+  },
+  "Tree|15 m|Pagi|ED3": {
+    "rssi": -91.0,
+    "jalur": "Via Router (C\u2192R)",
+    "router": "R2",
+    "jarak_cr": 11.0
+  },
+  "Tree|5 m|Pagi|ED1": {
+    "rssi": -55.0,
+    "jalur": "Via Router (C\u2192R)",
+    "router": "R1",
+    "jarak_cr": 2.5
+  },
+  "Tree|5 m|Pagi|ED2": {
+    "rssi": -55.0,
+    "jalur": "Via Router (C\u2192R)",
+    "router": "R1",
+    "jarak_cr": 2.5
+  },
+  "Tree|5 m|Pagi|ED3": {
+    "rssi": -58.0,
+    "jalur": "Via Router (C\u2192R)",
+    "router": "R2",
+    "jarak_cr": 4.0
+  }
+}
